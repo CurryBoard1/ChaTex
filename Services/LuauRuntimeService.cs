@@ -1,5 +1,6 @@
 using System.IO;
 using System.Diagnostics;
+using System.Text;
 
 namespace ChaTex.Services;
 
@@ -34,6 +35,8 @@ public sealed class LuauRuntimeService
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
             CreateNoWindow = true
         };
 

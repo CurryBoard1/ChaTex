@@ -1,11 +1,18 @@
-using ICSharpCode.AvalonEdit;
 using ChaTex.Models;
 using ChaTex.Services;
+using ChaTex.Syntax;
+using ICSharpCode.AvalonEdit;
 using Microsoft.Win32;
 using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
 
 namespace ChaTex;
 
@@ -16,38 +23,169 @@ public partial class MainWindow : Window
         public required ScriptDocument Document { get; init; }
         public required TextEditor Editor { get; init; }
         public required TabItem Tab { get; init; }
+        public required TextBlock TitleText { get; init; }
+        public required TextBlock DirtyMark { get; init; }
+        public bool IsDirty { get; set; }
     }
 
+    private const int ExecutionTimeoutSeconds = 10;
+
     private readonly ObservableCollection<ScriptDocument> _workspaceScripts = new();
+    private readonly ObservableCollection<LogEntry> _log = new();
     private readonly List<OpenScriptTab> _openTabs = new();
     private readonly WorkspaceService _workspace = new();
     private readonly LuauRuntimeService _runtime = new();
     private readonly string _settingsDirectory =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ChaTex");
+
     private string _runtimePath = "";
+    private bool _isRunning;
+    private int _newScriptCounter;
 
     public MainWindow()
     {
         InitializeComponent();
         WorkspaceList.ItemsSource = _workspaceScripts;
+        OutputList.ItemsSource = _log;
+
         LoadRuntimePath();
         RefreshWorkspace();
-        AddLog("[ChaTex] Workspace initialized.");
-        AddLog("[Info] Scripts run through the standalone Luau CLI, as a separate process.");
+        UpdateEmptyState();
+
+        AddLog("ChaTex listo.", LogKind.Success);
+        AddLog("Los scripts se ejecutan con el Luau CLI oficial, en un proceso aparte.", LogKind.Muted);
     }
+
+    // ───────────────────────── Ventana ─────────────────────────
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+
+        // Barra de título oscura del mismo color que el encabezado (Windows 10/11).
+        try
+        {
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            int dark = 1;
+            DwmSetWindowAttribute(hwnd, 20, ref dark, sizeof(int));      // DWMWA_USE_IMMERSIVE_DARK_MODE
+            int caption = 0x00211815;                                     // #151821 en formato 0x00BBGGRR
+            DwmSetWindowAttribute(hwnd, 35, ref caption, sizeof(int));   // DWMWA_CAPTION_COLOR (Windows 11)
+            int text = 0x00F0E9E6;                                        // #E6E9F0
+            DwmSetWindowAttribute(hwnd, 36, ref text, sizeof(int));      // DWMWA_TEXT_COLOR (Windows 11)
+        }
+        catch
+        {
+            // Versiones de Windows sin soporte: se queda la barra por defecto.
+        }
+    }
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        foreach (var tab in _openTabs.Where(t => t.IsDirty).ToList())
+        {
+            EditorTabs.SelectedItem = tab.Tab;
+            if (!CloseTab(tab))
+            {
+                e.Cancel = true;
+                return;
+            }
+        }
+        base.OnClosing(e);
+    }
+
+    private async void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        ModifierKeys mods = Keyboard.Modifiers;
+
+        if (e.Key == Key.F5 && mods == ModifierKeys.None)
+        {
+            e.Handled = true;
+            await RunActiveAsync();
+        }
+        else if (mods == ModifierKeys.Control && e.Key == Key.S)
+        {
+            e.Handled = true;
+            SaveActive(saveAs: false);
+        }
+        else if (mods == (ModifierKeys.Control | ModifierKeys.Shift) && e.Key == Key.S)
+        {
+            e.Handled = true;
+            SaveActive(saveAs: true);
+        }
+        else if (mods == ModifierKeys.Control && e.Key == Key.N)
+        {
+            e.Handled = true;
+            NewScript();
+        }
+        else if (mods == ModifierKeys.Control && e.Key == Key.O)
+        {
+            e.Handled = true;
+            OpenScriptWithDialog();
+        }
+        else if (mods == ModifierKeys.Control && e.Key == Key.W)
+        {
+            e.Handled = true;
+            if (ActiveTab is { } tab) CloseTab(tab);
+        }
+    }
+
+    // ───────────────────────── Utilidades de UI ─────────────────────────
 
     private OpenScriptTab? ActiveTab =>
         EditorTabs.SelectedItem is TabItem selected
             ? _openTabs.FirstOrDefault(tab => ReferenceEquals(tab.Tab, selected))
             : null;
 
-    private void AddLog(string message)
-    {
-        ConsoleOutput.AppendText($"[{DateTime.Now:HH:mm:ss}] {message}{Environment.NewLine}");
-        ConsoleOutput.ScrollToEnd();
-    }
+    private Brush Res(string key) => (Brush)FindResource(key);
 
     private void SetStatus(string message) => StatusText.Text = message;
+
+    private void AddLog(string message, LogKind kind = LogKind.Info)
+    {
+        Brush brush = kind switch
+        {
+            LogKind.Success => Res("SuccessBrush"),
+            LogKind.Warning => Res("WarningBrush"),
+            LogKind.Error => Res("ErrorBrush"),
+            LogKind.Muted => Res("MutedBrush"),
+            LogKind.Output => Res("TextBrush"),
+            _ => Res("SoftTextBrush")
+        };
+
+        string time = DateTime.Now.ToString("HH:mm:ss");
+        foreach (string line in message.Replace("\r\n", "\n").Split('\n'))
+            _log.Add(new LogEntry { Time = time, Message = line, Brush = brush });
+
+        while (_log.Count > 2000)
+            _log.RemoveAt(0);
+
+        if (_log.Count > 0)
+            OutputList.ScrollIntoView(_log[^1]);
+    }
+
+    private void UpdateEmptyState()
+    {
+        bool hasTabs = _openTabs.Count > 0;
+        EmptyState.Visibility = hasTabs ? Visibility.Collapsed : Visibility.Visible;
+        EditorTabs.Visibility = hasTabs ? Visibility.Visible : Visibility.Collapsed;
+        if (!hasTabs) CaretText.Text = "";
+    }
+
+    private void UpdateCaretText(OpenScriptTab? tab)
+    {
+        if (tab is null || !ReferenceEquals(tab, ActiveTab))
+        {
+            if (tab is null) CaretText.Text = "";
+            return;
+        }
+        var caret = tab.Editor.TextArea.Caret;
+        CaretText.Text = $"Ln {caret.Line}, Col {caret.Column}";
+    }
+
+    // ───────────────────────── Runtime de Luau ─────────────────────────
 
     private void LoadRuntimePath()
     {
@@ -59,19 +197,11 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(_runtimePath) || !File.Exists(_runtimePath))
         {
             string? detected = FindDefaultRuntime();
-            if (detected is not null)
-            {
-                _runtimePath = detected;
-                SaveRuntimePath();
-            }
-            else
-            {
-                _runtimePath = "";
-            }
+            _runtimePath = detected ?? "";
+            if (detected is not null) SaveRuntimePath();
         }
 
-        RuntimePathText.Text = string.IsNullOrWhiteSpace(_runtimePath) ? "Not configured" : _runtimePath;
-        SetStatus(string.IsNullOrWhiteSpace(_runtimePath) ? "Ready | Runtime not configured" : "Ready | Runtime configured");
+        UpdateRuntimeUi();
     }
 
     private static string? FindDefaultRuntime()
@@ -89,8 +219,36 @@ public partial class MainWindow : Window
     {
         Directory.CreateDirectory(_settingsDirectory);
         File.WriteAllText(Path.Combine(_settingsDirectory, "runtime-path.txt"), _runtimePath);
-        RuntimePathText.Text = _runtimePath;
     }
+
+    private bool RuntimeIsReady => !string.IsNullOrWhiteSpace(_runtimePath) && File.Exists(_runtimePath);
+
+    private void UpdateRuntimeUi()
+    {
+        bool ok = RuntimeIsReady;
+        RuntimeDot.Fill = Res(ok ? "SuccessBrush" : "WarningBrush");
+        RuntimeStateText.Text = ok ? "Luau listo" : "Luau no configurado";
+        RuntimePill.ToolTip = ok ? _runtimePath : "Elige luau.exe con el botón Runtime";
+        RuntimePathText.Text = ok ? _runtimePath : "Sin luau.exe: elígelo con el botón Runtime";
+    }
+
+    private void SelectRuntime_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "Elige el ejecutable de Luau (luau.exe)",
+            Filter = "Luau (luau.exe)|luau.exe|Ejecutables (*.exe)|*.exe"
+        };
+        if (dialog.ShowDialog(this) != true) return;
+
+        _runtimePath = dialog.FileName;
+        SaveRuntimePath();
+        UpdateRuntimeUi();
+        SetStatus("Runtime configurado");
+        AddLog($"Runtime: {_runtimePath}", LogKind.Success);
+    }
+
+    // ───────────────────────── Pestañas ─────────────────────────
 
     private void CreateTab(ScriptDocument document)
     {
@@ -108,38 +266,141 @@ public partial class MainWindow : Window
         {
             Text = document.Text,
             ShowLineNumbers = true,
-            FontFamily = new System.Windows.Media.FontFamily("Consolas"),
+            FontFamily = new System.Windows.Media.FontFamily("Cascadia Code, Consolas"),
             FontSize = 14,
-            Background = System.Windows.Media.Brushes.Transparent,
-            Foreground = System.Windows.Media.Brushes.WhiteSmoke,
-            LineNumbersForeground = System.Windows.Media.Brushes.Gray,
-            Padding = new Thickness(8),
-            WordWrap = false
+            Background = Res("EditorBrush"),
+            Foreground = Res("TextBrush"),
+            LineNumbersForeground = Res("SubtleBrush"),
+            Padding = new Thickness(4, 8, 4, 8),
+            WordWrap = false,
+            SyntaxHighlighting = LuauSyntax.Definition,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        };
+        editor.Options.HighlightCurrentLine = true;
+        editor.Options.ConvertTabsToSpaces = true;
+        editor.Options.IndentationSize = 4;
+        editor.Options.EnableHyperlinks = false;
+        editor.Options.EnableEmailHyperlinks = false;
+        editor.TextArea.TextView.CurrentLineBackground = new SolidColorBrush(Color.FromArgb(0x12, 0xFF, 0xFF, 0xFF));
+        editor.TextArea.TextView.CurrentLineBorder = new Pen(Brushes.Transparent, 0);
+        editor.TextArea.SelectionBrush = new SolidColorBrush(Color.FromArgb(0x55, 0x7C, 0x9C, 0xF5));
+        editor.TextArea.SelectionBorder = null;
+        editor.TextArea.SelectionForeground = null;
+        editor.TextArea.Caret.CaretBrush = Res("AccentBrush");
+
+        var titleText = new TextBlock
+        {
+            Text = document.Title,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var dirtyMark = new TextBlock
+        {
+            Text = "●",
+            FontSize = 9,
+            Margin = new Thickness(6, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = Res("AccentBrush"),
+            Visibility = Visibility.Collapsed,
+            ToolTip = "Cambios sin guardar"
+        };
+        var closeButton = new Button
+        {
+            Style = (Style)FindResource("TabCloseButton"),
+            Content = "",
+            ToolTip = "Cerrar (Ctrl+W)",
+            Margin = new Thickness(8, 0, 0, 0)
         };
 
-        var tab = new TabItem { Header = document.Title, Content = editor, Tag = document };
-        var openTab = new OpenScriptTab { Document = document, Editor = editor, Tab = tab };
+        var header = new StackPanel { Orientation = Orientation.Horizontal };
+        header.Children.Add(titleText);
+        header.Children.Add(dirtyMark);
+        header.Children.Add(closeButton);
+
+        var tab = new TabItem { Header = header, Content = editor, Tag = document };
+        var openTab = new OpenScriptTab
+        {
+            Document = document,
+            Editor = editor,
+            Tab = tab,
+            TitleText = titleText,
+            DirtyMark = dirtyMark
+        };
+
+        closeButton.Click += (_, _) => CloseTab(openTab);
+        editor.TextChanged += (_, _) => SetDirty(openTab, true);
+        editor.TextArea.Caret.PositionChanged += (_, _) => UpdateCaretText(openTab);
+        editor.Loaded += (_, _) => editor.TextArea.Focus();
+
         _openTabs.Add(openTab);
         EditorTabs.Items.Add(tab);
         EditorTabs.SelectedItem = tab;
+        UpdateEmptyState();
+        UpdateCaretText(openTab);
     }
 
-    private void NewScript_Click(object sender, RoutedEventArgs e)
+    private static void SetDirty(OpenScriptTab tab, bool dirty)
     {
-        var document = new ScriptDocument();
-        CreateTab(document);
-        SetStatus("New script created");
+        if (tab.IsDirty == dirty) return;
+        tab.IsDirty = dirty;
+        tab.DirtyMark.Visibility = dirty ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private void OpenScript_Click(object sender, RoutedEventArgs e)
+    private bool CloseTab(OpenScriptTab tab)
+    {
+        if (tab.IsDirty)
+        {
+            EditorTabs.SelectedItem = tab.Tab;
+            var answer = MessageBox.Show(this,
+                $"¿Quieres guardar los cambios de {tab.Document.Title}?",
+                "ChaTex", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
+
+            if (answer == MessageBoxResult.Cancel) return false;
+            if (answer == MessageBoxResult.Yes && !SaveTab(tab, saveAs: false)) return false;
+        }
+
+        _openTabs.Remove(tab);
+        EditorTabs.Items.Remove(tab.Tab);
+        UpdateEmptyState();
+        return true;
+    }
+
+    private void EditorTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (e.Source != EditorTabs) return;
+
+        var active = ActiveTab;
+        SetStatus(active is null ? "Listo" : $"Editando {active.Document.Title}");
+        UpdateCaretText(active);
+    }
+
+    // ───────────────────────── Archivos ─────────────────────────
+
+    private void NewScript_Click(object sender, RoutedEventArgs e) => NewScript();
+
+    private void NewScript()
+    {
+        _newScriptCounter++;
+        var document = new ScriptDocument
+        {
+            Title = _newScriptCounter == 1 ? "nuevo.luau" : $"nuevo-{_newScriptCounter}.luau"
+        };
+        CreateTab(document);
+        SetStatus("Script nuevo");
+    }
+
+    private void OpenScript_Click(object sender, RoutedEventArgs e) => OpenScriptWithDialog();
+
+    private void OpenScriptWithDialog()
     {
         var dialog = new OpenFileDialog
         {
-            Filter = "Luau scripts (*.luau;*.lua)|*.luau;*.lua|All files (*.*)|*.*",
+            Title = "Abrir script",
+            Filter = "Scripts Luau (*.luau;*.lua)|*.luau;*.lua|Todos los archivos (*.*)|*.*",
             InitialDirectory = _workspace.ScriptsDirectory
         };
 
-        if (dialog.ShowDialog() != true) return;
+        if (dialog.ShowDialog(this) != true) return;
         OpenPath(dialog.FileName);
     }
 
@@ -154,12 +415,28 @@ public partial class MainWindow : Window
                 Text = File.ReadAllText(path)
             };
             CreateTab(document);
-            AddLog($"Opened: {path}");
+            SetStatus($"Abierto: {document.Title}");
         }
         catch (Exception ex)
         {
-            AddLog($"[Error] Could not open file: {ex.Message}");
-            MessageBox.Show(ex.Message, "Open error", MessageBoxButton.OK, MessageBoxImage.Error);
+            AddLog($"No se pudo abrir el archivo: {ex.Message}", LogKind.Error);
+            MessageBox.Show(this, ex.Message, "Error al abrir", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private void OpenScriptsFolder_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = _workspace.ScriptsDirectory,
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            AddLog($"No se pudo abrir la carpeta: {ex.Message}", LogKind.Error);
         }
     }
 
@@ -176,132 +453,152 @@ public partial class MainWindow : Window
                 Title = Path.GetFileName(path)
             });
         }
+
+        WorkspaceEmptyText.Visibility = _workspaceScripts.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void WorkspaceList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (WorkspaceList.SelectedItem is ScriptDocument document && document.FilePath is not null)
+        {
             OpenPath(document.FilePath);
+            // Se limpia la selección para que se pueda volver a abrir el mismo archivo con otro clic.
+            WorkspaceList.SelectedItem = null;
+        }
     }
 
-    private void EditorTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (e.Source != EditorTabs) return;
-        if (ActiveTab is { } tab)
-            SetStatus($"Editing: {tab.Document.Title}");
-    }
+    private void Save_Click(object sender, RoutedEventArgs e) => SaveActive(saveAs: false);
+    private void SaveAs_Click(object sender, RoutedEventArgs e) => SaveActive(saveAs: true);
 
     private bool SaveActive(bool saveAs)
     {
         var active = ActiveTab;
         if (active is null)
         {
-            AddLog("[Warning] No open script.");
+            AddLog("No hay ningún script abierto.", LogKind.Warning);
             return false;
         }
+        return SaveTab(active, saveAs);
+    }
 
-        string? path = active.Document.FilePath;
+    private bool SaveTab(OpenScriptTab tab, bool saveAs)
+    {
+        string? path = tab.Document.FilePath;
         if (saveAs || string.IsNullOrWhiteSpace(path))
         {
             var dialog = new SaveFileDialog
             {
-                Filter = "Luau script (*.luau)|*.luau|Lua script (*.lua)|*.lua",
+                Title = "Guardar script",
+                Filter = "Script Luau (*.luau)|*.luau|Script Lua (*.lua)|*.lua",
                 DefaultExt = ".luau",
-                FileName = active.Document.Title,
+                FileName = tab.Document.Title,
                 InitialDirectory = _workspace.ScriptsDirectory
             };
-            if (dialog.ShowDialog() != true) return false;
+            if (dialog.ShowDialog(this) != true) return false;
             path = dialog.FileName;
         }
 
         try
         {
-            File.WriteAllText(path!, active.Editor.Text);
-            active.Document.FilePath = path;
-            active.Document.Title = Path.GetFileName(path);
-            active.Tab.Header = active.Document.Title;
-            AddLog($"Saved: {path}");
+            File.WriteAllText(path, tab.Editor.Text);
+            tab.Document.FilePath = path;
+            tab.Document.Title = Path.GetFileName(path);
+            tab.TitleText.Text = tab.Document.Title;
+            SetDirty(tab, false);
             RefreshWorkspace();
-            SetStatus($"Saved: {active.Document.Title}");
+            AddLog($"Guardado: {path}", LogKind.Success);
+            SetStatus($"Guardado: {tab.Document.Title}");
             return true;
         }
         catch (Exception ex)
         {
-            AddLog($"[Error] Save failed: {ex.Message}");
-            MessageBox.Show(ex.Message, "Save error", MessageBoxButton.OK, MessageBoxImage.Error);
+            AddLog($"No se pudo guardar: {ex.Message}", LogKind.Error);
+            MessageBox.Show(this, ex.Message, "Error al guardar", MessageBoxButton.OK, MessageBoxImage.Error);
             return false;
         }
     }
 
-    private void Save_Click(object sender, RoutedEventArgs e) => SaveActive(false);
-    private void SaveAs_Click(object sender, RoutedEventArgs e) => SaveActive(true);
-
     private void Clear_Click(object sender, RoutedEventArgs e)
     {
-        if (ActiveTab is { } tab) tab.Editor.Clear();
+        if (ActiveTab is not { } tab) return;
+        // Document.Remove conserva el historial, así que Ctrl+Z lo recupera.
+        tab.Editor.Document.Remove(0, tab.Editor.Document.TextLength);
+        tab.Editor.TextArea.Focus();
     }
 
-    private void ClearOutput_Click(object sender, RoutedEventArgs e) => ConsoleOutput.Clear();
+    private void ClearOutput_Click(object sender, RoutedEventArgs e) => _log.Clear();
 
-    private void SelectRuntime_Click(object sender, RoutedEventArgs e)
+    // ───────────────────────── Ejecución ─────────────────────────
+
+    private async void Execute_Click(object sender, RoutedEventArgs e) => await RunActiveAsync();
+
+    private async Task RunActiveAsync()
     {
-        var dialog = new OpenFileDialog
-        {
-            Title = "Select the standalone Luau CLI executable",
-            Filter = "Luau executable (luau.exe)|luau.exe|Executable files (*.exe)|*.exe"
-        };
-        if (dialog.ShowDialog() != true) return;
+        if (_isRunning) return;
 
-        _runtimePath = dialog.FileName;
-        SaveRuntimePath();
-        SetStatus("Runtime configured");
-        AddLog($"Runtime selected: {_runtimePath}");
-    }
-
-    private async void Execute_Click(object sender, RoutedEventArgs e)
-    {
         var active = ActiveTab;
         if (active is null)
         {
-            AddLog("[Warning] Open or create a script first.");
+            AddLog("Abre o crea un script primero.", LogKind.Warning);
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(_runtimePath) || !File.Exists(_runtimePath))
+        if (!RuntimeIsReady)
         {
-            AddLog("[Error] Configure a valid luau.exe first using 'Select luau.exe...'.");
+            AddLog("No hay luau.exe configurado. Elígelo con el botón Runtime.", LogKind.Error);
+            UpdateRuntimeUi();
             return;
         }
 
         string tempPath = Path.Combine(Path.GetTempPath(), $"ChaTex-{Guid.NewGuid():N}.luau");
+        _isRunning = true;
+        RunButton.IsEnabled = false;
+        RunButtonText.Text = "Ejecutando…";
+        var stopwatch = Stopwatch.StartNew();
+
         try
         {
             await File.WriteAllTextAsync(tempPath, active.Editor.Text);
-            SetStatus("Running standalone Luau process...");
-            AddLog($"Executing {active.Document.Title}");
+            SetStatus($"Ejecutando {active.Document.Title}…");
+            AddLog($"▶ {active.Document.Title}", LogKind.Info);
 
-            var result = await _runtime.ExecuteFileAsync(_runtimePath, tempPath, timeoutSeconds: 10);
+            var result = await _runtime.ExecuteFileAsync(_runtimePath, tempPath, ExecutionTimeoutSeconds);
+            stopwatch.Stop();
 
             if (!string.IsNullOrWhiteSpace(result.StandardOutput))
-                AddLog(result.StandardOutput.TrimEnd());
+                AddLog(result.StandardOutput.TrimEnd(), LogKind.Output);
+
             if (!string.IsNullOrWhiteSpace(result.StandardError))
-                AddLog("[stderr] " + result.StandardError.TrimEnd());
+                AddLog(result.StandardError.TrimEnd().Replace(tempPath, active.Document.Title), LogKind.Error);
 
-            AddLog(result.TimedOut
-                ? "[Warning] Execution stopped after the time limit."
-                : $"Process finished with exit code {result.ExitCode}.");
-
-            SetStatus(result.TimedOut ? "Execution timed out" :
-                result.ExitCode == 0 ? "Execution completed" : $"Execution failed ({result.ExitCode})");
+            string elapsed = $"{stopwatch.Elapsed.TotalSeconds:0.00} s";
+            if (result.TimedOut)
+            {
+                AddLog($"Detenido: superó el límite de {ExecutionTimeoutSeconds} s.", LogKind.Warning);
+                SetStatus("Tiempo agotado");
+            }
+            else if (result.ExitCode == 0)
+            {
+                AddLog($"✓ Terminado en {elapsed}", LogKind.Success);
+                SetStatus($"Ejecutado en {elapsed}");
+            }
+            else
+            {
+                AddLog($"✗ Falló con código {result.ExitCode} ({elapsed})", LogKind.Error);
+                SetStatus("Error al ejecutar");
+            }
         }
         catch (Exception ex)
         {
-            AddLog($"[Error] Runtime error: {ex.Message}");
-            SetStatus("Runtime error");
+            AddLog($"Error al ejecutar: {ex.Message}", LogKind.Error);
+            SetStatus("Error del runtime");
         }
         finally
         {
-            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { /* Best-effort cleanup. */ }
+            _isRunning = false;
+            RunButton.IsEnabled = true;
+            RunButtonText.Text = "Ejecutar";
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { /* limpieza opcional */ }
         }
     }
 }

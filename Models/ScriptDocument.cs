@@ -2,9 +2,10 @@ namespace ChaTex.Models;
 
 public sealed class ScriptDocument
 {
-    public string Title { get; set; } = "Untitled.luau";
+    public string Title { get; set; } = "nuevo.luau";
     public string? FilePath { get; set; }
-    public string Text { get; set; } = "-- Write Luau here\n\nprint(\"Hello from ChaTex!\")";
+    public string Text { get; set; } =
+        "-- Escribe tu código Luau aquí\n\nlocal nombre = \"ChaTex\"\nprint(`¡Hola desde {nombre}!`)\n";
 
     public override string ToString() => Title;
 }
