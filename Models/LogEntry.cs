@@ -18,8 +18,7 @@ public sealed class LogEntry
     public required string Time { get; init; }
     public required string Message { get; init; }
     public required Brush Brush { get; init; }
-    public LogKind Kind { get; init; } = LogKind.Info;
+    public required LogKind Kind { get; init; }
 
-    /// <summary>Formato usado al copiar al portapapeles o guardar en archivo.</summary>
     public override string ToString() => $"[{Time}] {Message}";
 }

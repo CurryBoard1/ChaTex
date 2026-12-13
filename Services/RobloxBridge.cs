@@ -1,11 +1,9 @@
-using System.Collections.Concurrent;
+using System.IO;
 using System.Net;
 using System.Text;
-using System.IO;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
-
-
 
 namespace ChaTex.Services;
 
@@ -18,8 +16,7 @@ public sealed class RobloxBridge : IDisposable
     public const int DefaultPort = 8734;
 
     private readonly HttpListener _listener = new();
-    private readonly ConcurrentQueue<string> _queue = new();
-    private readonly SemaphoreSlim _signal = new(0, int.MaxValue);
+    private readonly Channel<string> _channel = Channel.CreateUnbounded<string>();
     private CancellationTokenSource? _cts;
 
     public int Port { get; }
@@ -43,11 +40,11 @@ public sealed class RobloxBridge : IDisposable
             HttpListenerContext ctx;
             try { ctx = await _listener.GetContextAsync(); }
             catch { break; }
-            _ = Task.Run(() => HandleAsync(ctx));
+            _ = Task.Run(() => HandleAsync(ctx, ct));
         }
     }
 
-    private async Task HandleAsync(HttpListenerContext ctx)
+    private async Task HandleAsync(HttpListenerContext ctx, CancellationToken ct)
     {
         try
         {
@@ -55,14 +52,15 @@ public sealed class RobloxBridge : IDisposable
             {
                 case "/next":
                     LastPollUtc = DateTime.UtcNow;
-                    if (!await _signal.WaitAsync(TimeSpan.FromSeconds(25)) || !_queue.TryDequeue(out string? code))
+                    string? code = await WaitForScriptAsync(ct);
+                    if (code is null)
                     {
                         ctx.Response.StatusCode = 204;
                         break;
                     }
                     byte[] bytes = Encoding.UTF8.GetBytes(code);
                     ctx.Response.ContentType = "text/plain; charset=utf-8";
-                    await ctx.Response.OutputStream.WriteAsync(bytes);
+                    await ctx.Response.OutputStream.WriteAsync(bytes, CancellationToken.None);
                     break;
 
                 case "/log":
@@ -71,17 +69,32 @@ public sealed class RobloxBridge : IDisposable
                     break;
             }
         }
+        catch
+        {
+            try { ctx.Response.StatusCode = 500; } catch { /* ya cerrado */ }
+        }
         finally
         {
             try { ctx.Response.Close(); } catch { /* cliente cortó */ }
         }
     }
 
-    public void Push(string code)
+    private async Task<string?> WaitForScriptAsync(CancellationToken ct)
     {
-        _queue.Enqueue(code);
-        _signal.Release();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(25));
+
+        try
+        {
+            return await _channel.Reader.ReadAsync(timeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
     }
+
+    public void Push(string code) => _channel.Writer.TryWrite(code);
 
     public void Dispose()
     {
