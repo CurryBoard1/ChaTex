@@ -21,6 +21,15 @@
                 BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,0,0,1" Padding="18,0">
             <DockPanel>
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="BridgeButton" Style="{StaticResource GhostButton}" Margin="8,0,0,0"
+        Click="BridgeToggle_Click" ToolTip="Puente a Roblox en localhost:8734">
+    <StackPanel Orientation="Horizontal">
+        <Ellipse x:Name="BridgeDot" Width="8" Height="8"
+                 Fill="{StaticResource SubtleBrush}" VerticalAlignment="Center"/>
+        <TextBlock x:Name="BridgeText" Text="Roblox" Margin="8,0,0,0"/>
+    </StackPanel>
+</Button>
+                    
                     <Border x:Name="RuntimePill" CornerRadius="13" Padding="11,5"
                             Background="{StaticResource Panel2Brush}"
                             BorderBrush="{StaticResource BorderBrush}" BorderThickness="1"
