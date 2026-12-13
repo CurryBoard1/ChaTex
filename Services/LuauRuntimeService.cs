@@ -33,6 +33,7 @@ public sealed class LuauRuntimeService
             FileName = executablePath,
             WorkingDirectory = Path.GetDirectoryName(scriptPath) ?? Environment.CurrentDirectory,
             UseShellExecute = false,
+            RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8,
@@ -44,6 +45,9 @@ public sealed class LuauRuntimeService
 
         using var process = new Process { StartInfo = startInfo };
         process.Start();
+
+        // stdin vacío y cerrado: si algo llegara a leer de la entrada, recibe fin de archivo en vez de esperar.
+        process.StandardInput.Close();
 
         Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync();
         Task<string> stderrTask = process.StandardError.ReadToEndAsync();
@@ -59,10 +63,11 @@ public sealed class LuauRuntimeService
         {
             try { process.Kill(entireProcessTree: true); } catch { /* Process may have exited. */ }
             await process.WaitForExitAsync(CancellationToken.None);
+            // El aviso de tiempo agotado lo muestra la ventana; aquí solo se devuelve lo que alcanzó a imprimir.
             return new LuauExecutionResult(
                 -1,
                 await stdoutTask,
-                (await stderrTask) + Environment.NewLine + "[ChaTex] Execution timed out.",
+                await stderrTask,
                 true);
         }
 

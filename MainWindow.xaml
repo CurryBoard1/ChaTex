@@ -222,20 +222,59 @@
                 <Border Grid.Row="2" Style="{StaticResource Card}">
                     <DockPanel Margin="10">
                         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
-                            <Button DockPanel.Dock="Right" Style="{StaticResource GhostButton}" Padding="8,4"
-                                    Click="ClearOutput_Click" ToolTip="Limpiar la salida">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Style="{StaticResource Icon}" Text="&#xE74D;" FontSize="11"/>
-                                    <TextBlock Text="Limpiar" Margin="6,0,0,0" FontSize="12"/>
-                                </StackPanel>
-                            </Button>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                <Button Style="{StaticResource GhostButton}" Padding="8,4"
+                                        Click="CopyOutput_Click"
+                                        ToolTip="Copia las líneas seleccionadas, o toda la salida si no hay selección (Ctrl+C)">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Style="{StaticResource Icon}" Text="&#xE8C8;" FontSize="11"/>
+                                        <TextBlock Text="Copiar" Margin="6,0,0,0" FontSize="12"/>
+                                    </StackPanel>
+                                </Button>
+                                <Button Style="{StaticResource GhostButton}" Padding="8,4" Margin="2,0,0,0"
+                                        Click="OpenLogFile_Click"
+                                        ToolTip="Abrir el archivo donde se guarda toda la salida (salida.log)">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Style="{StaticResource Icon}" Text="&#xE7C3;" FontSize="11"/>
+                                        <TextBlock Text="Log" Margin="6,0,0,0" FontSize="12"/>
+                                    </StackPanel>
+                                </Button>
+                                <Button Style="{StaticResource GhostButton}" Padding="8,4" Margin="2,0,0,0"
+                                        Click="ClearOutput_Click" ToolTip="Limpiar la salida">
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Style="{StaticResource Icon}" Text="&#xE74D;" FontSize="11"/>
+                                        <TextBlock Text="Limpiar" Margin="6,0,0,0" FontSize="12"/>
+                                    </StackPanel>
+                                </Button>
+                            </StackPanel>
                             <TextBlock Style="{StaticResource SectionLabel}" Text="SALIDA"
                                        Margin="4,0,0,0" VerticalAlignment="Center"/>
                         </DockPanel>
                         <Border Background="{StaticResource EditorBrush}" CornerRadius="7"
                                 BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" Padding="10,6">
                             <ListBox x:Name="OutputList" ItemContainerStyle="{StaticResource LogItem}"
+                                     SelectionMode="Extended"
                                      FontFamily="Cascadia Mono, Consolas" FontSize="12">
+                                <ListBox.CommandBindings>
+                                    <CommandBinding Command="ApplicationCommands.Copy"
+                                                    Executed="CopyOutputSelection_Executed"/>
+                                </ListBox.CommandBindings>
+                                <ListBox.ContextMenu>
+                                    <ContextMenu>
+                                        <MenuItem Header="Copiar selección" InputGestureText="Ctrl+C"
+                                                  Click="CopySelectedOutput_Click"/>
+                                        <MenuItem Header="Copiar todo" Click="CopyAllOutput_Click"/>
+                                        <MenuItem Header="Copiar solo errores" Click="CopyErrorOutput_Click"/>
+                                        <MenuItem Header="Seleccionar todo" InputGestureText="Ctrl+A"
+                                                  Click="SelectAllOutput_Click"/>
+                                        <Separator/>
+                                        <MenuItem Header="Guardar salida como…" Click="SaveOutput_Click"/>
+                                        <MenuItem Header="Abrir salida.log" Click="OpenLogFile_Click"/>
+                                        <MenuItem Header="Abrir errores.log" Click="OpenCrashLog_Click"/>
+                                        <Separator/>
+                                        <MenuItem Header="Limpiar salida" Click="ClearOutput_Click"/>
+                                    </ContextMenu>
+                                </ListBox.ContextMenu>
                                 <ListBox.ItemTemplate>
                                     <DataTemplate>
                                         <Grid>

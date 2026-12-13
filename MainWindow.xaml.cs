@@ -38,6 +38,10 @@ public partial class MainWindow : Window
     private readonly string _settingsDirectory =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ChaTex");
 
+    /// <summary>Copia en disco de todo lo que aparece en SALIDA: %AppData%\ChaTex\logs\salida.log</summary>
+    private readonly string _logFilePath = Path.Combine(App.LogDirectory, "salida.log");
+    private const long MaxLogFileBytes = 2 * 1024 * 1024;
+
     private string _runtimePath = "";
     private bool _isRunning;
     private int _newScriptCounter;
@@ -48,12 +52,16 @@ public partial class MainWindow : Window
         WorkspaceList.ItemsSource = _workspaceScripts;
         OutputList.ItemsSource = _log;
 
+        InitLogFile();
         LoadRuntimePath();
         RefreshWorkspace();
         UpdateEmptyState();
 
         AddLog("ChaTex listo.", LogKind.Success);
         AddLog("Los scripts se ejecutan con el Luau CLI oficial, en un proceso aparte.", LogKind.Muted);
+        AddLog(RuntimeIsReady ? $"Runtime: {_runtimePath}" : "Sin luau.exe configurado: elígelo con el botón Runtime.",
+               RuntimeIsReady ? LogKind.Muted : LogKind.Warning);
+        AddLog("Tip: selecciona líneas y usa Ctrl+C, o clic derecho para más opciones de copiado.", LogKind.Muted);
     }
 
     // ───────────────────────── Ventana ─────────────────────────
@@ -156,14 +164,152 @@ public partial class MainWindow : Window
         };
 
         string time = DateTime.Now.ToString("HH:mm:ss");
-        foreach (string line in message.Replace("\r\n", "\n").Split('\n'))
-            _log.Add(new LogEntry { Time = time, Message = line, Brush = brush });
+        string[] lines = message.Replace("\r\n", "\n").Split('\n');
+        foreach (string line in lines)
+            _log.Add(new LogEntry { Time = time, Message = line, Brush = brush, Kind = kind });
 
         while (_log.Count > 2000)
             _log.RemoveAt(0);
 
         if (_log.Count > 0)
             OutputList.ScrollIntoView(_log[^1]);
+
+        string tag = kind switch
+        {
+            LogKind.Error => "ERROR ",
+            LogKind.Warning => "AVISO ",
+            _ => ""
+        };
+        AppendToLogFile(string.Concat(lines.Select(line => $"[{time}] {tag}{line}{Environment.NewLine}")));
+    }
+
+    // ───────────────────────── Log en archivo ─────────────────────────
+
+    private void InitLogFile()
+    {
+        try
+        {
+            Directory.CreateDirectory(App.LogDirectory);
+
+            // Rotación simple: si crece mucho, se guarda como salida.old.log y se empieza de nuevo.
+            var info = new FileInfo(_logFilePath);
+            if (info.Exists && info.Length > MaxLogFileBytes)
+                File.Move(_logFilePath, Path.Combine(App.LogDirectory, "salida.old.log"), overwrite: true);
+
+            AppendToLogFile($"{Environment.NewLine}===== ChaTex iniciado {DateTime.Now:yyyy-MM-dd HH:mm:ss} =====" +
+                            $"{Environment.NewLine}.NET {Environment.Version} · {RuntimeInformation.OSDescription}" +
+                            Environment.NewLine);
+        }
+        catch
+        {
+            // Sin log en disco la app sigue funcionando igual.
+        }
+    }
+
+    private void AppendToLogFile(string text)
+    {
+        try { File.AppendAllText(_logFilePath, text); }
+        catch { /* El log en disco es opcional. */ }
+    }
+
+    /// <summary>Escribe detalles largos (stack traces) solo en salida.log, sin llenar el panel.</summary>
+    private void LogDetail(string text) =>
+        AppendToLogFile(text.TrimEnd() + Environment.NewLine);
+
+    // ───────────────────────── Copiar salida ─────────────────────────
+
+    private List<LogEntry> SelectedLogEntries()
+    {
+        var selected = new HashSet<LogEntry>(OutputList.SelectedItems.Cast<LogEntry>());
+        // En el orden en que aparecen, no en el orden en que se hizo clic.
+        return _log.Where(selected.Contains).ToList();
+    }
+
+    private void CopyEntries(IReadOnlyCollection<LogEntry> entries, string description)
+    {
+        if (entries.Count == 0)
+        {
+            SetStatus("No hay nada que copiar");
+            return;
+        }
+
+        string text = string.Join(Environment.NewLine, entries.Select(entry => entry.ToString()));
+        SetStatus(ClipboardService.TrySetText(text)
+            ? $"Copiado al portapapeles: {entries.Count} línea(s) {description}"
+            : "No se pudo copiar: el portapapeles está ocupado, intenta de nuevo");
+    }
+
+    /// <summary>Botón Copiar: la selección si hay, si no, toda la salida.</summary>
+    private void CopyOutput_Click(object sender, RoutedEventArgs e)
+    {
+        var selected = SelectedLogEntries();
+        if (selected.Count > 0) CopyEntries(selected, "seleccionadas");
+        else CopyEntries(_log.ToList(), "(toda la salida)");
+    }
+
+    private void CopyOutputSelection_Executed(object sender, ExecutedRoutedEventArgs e) =>
+        CopyEntries(SelectedLogEntries(), "seleccionadas");
+
+    private void CopySelectedOutput_Click(object sender, RoutedEventArgs e) =>
+        CopyEntries(SelectedLogEntries(), "seleccionadas");
+
+    private void CopyAllOutput_Click(object sender, RoutedEventArgs e) =>
+        CopyEntries(_log.ToList(), "(toda la salida)");
+
+    private void CopyErrorOutput_Click(object sender, RoutedEventArgs e) =>
+        CopyEntries(_log.Where(entry => entry.Kind is LogKind.Error or LogKind.Warning).ToList(), "de errores");
+
+    private void SelectAllOutput_Click(object sender, RoutedEventArgs e)
+    {
+        OutputList.SelectAll();
+        OutputList.Focus();
+    }
+
+    private void SaveOutput_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new SaveFileDialog
+        {
+            Title = "Guardar salida",
+            Filter = "Texto (*.txt)|*.txt|Log (*.log)|*.log",
+            DefaultExt = ".txt",
+            FileName = $"chatex-salida-{DateTime.Now:yyyyMMdd-HHmmss}.txt"
+        };
+        if (dialog.ShowDialog(this) != true) return;
+
+        try
+        {
+            File.WriteAllLines(dialog.FileName, _log.Select(entry => entry.ToString()));
+            SetStatus($"Salida guardada: {Path.GetFileName(dialog.FileName)}");
+        }
+        catch (Exception ex)
+        {
+            AddLog($"No se pudo guardar la salida: {ex.Message}", LogKind.Error);
+        }
+    }
+
+    private void OpenLogFile_Click(object sender, RoutedEventArgs e) => OpenInDefaultApp(_logFilePath);
+
+    private void OpenCrashLog_Click(object sender, RoutedEventArgs e)
+    {
+        if (!File.Exists(App.CrashLogPath))
+        {
+            SetStatus("No hay errores inesperados registrados (errores.log no existe)");
+            return;
+        }
+        OpenInDefaultApp(App.CrashLogPath);
+    }
+
+    private void OpenInDefaultApp(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) File.WriteAllText(path, "");
+            Process.Start(new ProcessStartInfo { FileName = path, UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            AddLog($"No se pudo abrir {Path.GetFileName(path)}: {ex.Message}", LogKind.Error);
+        }
     }
 
     private void UpdateEmptyState()
@@ -208,6 +354,8 @@ public partial class MainWindow : Window
     {
         string[] candidates =
         {
+            // Ubicación estable que no se borra con dotnet clean ni al volver a publicar.
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ChaTex", "runtime", "luau.exe"),
             Path.Combine(AppContext.BaseDirectory, "luau.exe"),
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Luau", "luau.exe"),
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Documents", "Luau", "luau.exe")
@@ -521,6 +669,7 @@ public partial class MainWindow : Window
     private void Clear_Click(object sender, RoutedEventArgs e)
     {
         if (ActiveTab is not { } tab) return;
+        if (tab.Editor.Document.TextLength == 0) return; // Ya está vacío: no hay nada que marcar como cambiado.
         // Document.Remove conserva el historial, así que Ctrl+Z lo recupera.
         tab.Editor.Document.Remove(0, tab.Editor.Document.TextLength);
         tab.Editor.TextArea.Focus();
@@ -550,7 +699,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        string tempPath = Path.Combine(Path.GetTempPath(), $"ChaTex-{Guid.NewGuid():N}.luau");
+        string? tempPath = null;
         _isRunning = true;
         RunButton.IsEnabled = false;
         RunButtonText.Text = "Ejecutando…";
@@ -558,23 +707,42 @@ public partial class MainWindow : Window
 
         try
         {
-            await File.WriteAllTextAsync(tempPath, active.Editor.Text);
+            string scriptPath;
+            string? savedPath = active.Document.FilePath;
+
+            if (savedPath is not null && !active.IsDirty && File.Exists(savedPath))
+            {
+                // Guardado y sin cambios: se ejecuta el archivo real, así require("./modulo") resuelve normal.
+                scriptPath = savedPath;
+            }
+            else
+            {
+                tempPath = await WriteRunCopyAsync(active.Editor.Text, savedPath);
+                scriptPath = tempPath;
+
+                if (savedPath is null && active.Editor.Text.Contains("require"))
+                    AddLog("Este script no está guardado: require(\"./...\") no encontrará tus módulos hasta que lo guardes " +
+                           "en la misma carpeta que ellos.", LogKind.Warning);
+            }
+
             SetStatus($"Ejecutando {active.Document.Title}…");
             AddLog($"▶ {active.Document.Title}", LogKind.Info);
 
-            var result = await _runtime.ExecuteFileAsync(_runtimePath, tempPath, ExecutionTimeoutSeconds);
+            var result = await _runtime.ExecuteFileAsync(_runtimePath, scriptPath, ExecutionTimeoutSeconds);
             stopwatch.Stop();
 
             if (!string.IsNullOrWhiteSpace(result.StandardOutput))
-                AddLog(result.StandardOutput.TrimEnd(), LogKind.Output);
+                AddLog(HideTempPath(result.StandardOutput.TrimEnd(), scriptPath, active.Document.Title), LogKind.Output);
 
             if (!string.IsNullOrWhiteSpace(result.StandardError))
-                AddLog(result.StandardError.TrimEnd().Replace(tempPath, active.Document.Title), LogKind.Error);
+                AddLog(HideTempPath(result.StandardError.TrimEnd(), scriptPath, active.Document.Title), LogKind.Error);
 
             string elapsed = $"{stopwatch.Elapsed.TotalSeconds:0.00} s";
             if (result.TimedOut)
             {
                 AddLog($"Detenido: superó el límite de {ExecutionTimeoutSeconds} s.", LogKind.Warning);
+                AddLog("Lo último que imprimió el script antes del corte puede no aparecer: luau.exe guarda la salida " +
+                       "en búfer y se pierde al detenerlo a la fuerza.", LogKind.Muted);
                 SetStatus("Tiempo agotado");
             }
             else if (result.ExitCode == 0)
@@ -584,13 +752,31 @@ public partial class MainWindow : Window
             }
             else
             {
-                AddLog($"✗ Falló con código {result.ExitCode} ({elapsed})", LogKind.Error);
+                AddLog($"✗ Falló con código {FormatExitCode(result.ExitCode)} ({elapsed})", LogKind.Error);
+
+                if (DescribeExitCode(result.ExitCode) is { } hint)
+                    AddLog(hint, LogKind.Warning);
+                else if (string.IsNullOrWhiteSpace(result.StandardOutput) &&
+                         string.IsNullOrWhiteSpace(result.StandardError))
+                    AddLog("luau.exe terminó con error sin escribir nada en la salida.", LogKind.Warning);
+
                 SetStatus("Error al ejecutar");
             }
         }
+        catch (Win32Exception ex)
+        {
+            // Falla al *iniciar* luau.exe (bloqueado por Windows, no existe, etc.).
+            AddLog($"No se pudo iniciar luau.exe: {ex.Message} (código Win32 {ex.NativeErrorCode})", LogKind.Error);
+            if (DescribeStartFailure(ex.NativeErrorCode) is { } hint)
+                AddLog(hint, LogKind.Warning);
+            AddLog($"Runtime: {_runtimePath}", LogKind.Muted);
+            LogDetail(ex.ToString());
+            SetStatus("No se pudo iniciar luau.exe");
+        }
         catch (Exception ex)
         {
-            AddLog($"Error al ejecutar: {ex.Message}", LogKind.Error);
+            AddLog($"Error al ejecutar ({ex.GetType().Name}): {ex.Message}", LogKind.Error);
+            LogDetail(ex.ToString());
             SetStatus("Error del runtime");
         }
         finally
@@ -598,7 +784,83 @@ public partial class MainWindow : Window
             _isRunning = false;
             RunButton.IsEnabled = true;
             RunButtonText.Text = "Ejecutar";
-            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { /* limpieza opcional */ }
+            try { if (tempPath is not null && File.Exists(tempPath)) File.Delete(tempPath); } catch { /* limpieza opcional */ }
         }
     }
+
+    /// <summary>
+    /// Escribe el texto del editor en un archivo temporal para ejecutarlo.
+    /// Si el script tiene carpeta, la copia va ahí mismo (oculta) para que require y .luaurc
+    /// se resuelvan igual que con el archivo real; si no se puede, va a %TEMP%.
+    /// </summary>
+    private async Task<string> WriteRunCopyAsync(string text, string? savedPath)
+    {
+        string fileName = $"{WorkspaceService.RunCopyPrefix}{Guid.NewGuid():N}.luau";
+
+        if (Path.GetDirectoryName(savedPath ?? "") is { Length: > 0 } scriptDirectory)
+        {
+            string besideOriginal = Path.Combine(scriptDirectory, fileName);
+            try
+            {
+                await File.WriteAllTextAsync(besideOriginal, text);
+                try { File.SetAttributes(besideOriginal, File.GetAttributes(besideOriginal) | FileAttributes.Hidden); }
+                catch { /* Que no quede oculto no es grave. */ }
+                return besideOriginal;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                AddLog($"No se pudo crear la copia junto al script ({ex.Message}); se usa %TEMP% y require(\"./...\") puede fallar.",
+                       LogKind.Warning);
+            }
+        }
+
+        string inTemp = Path.Combine(Path.GetTempPath(), fileName);
+        await File.WriteAllTextAsync(inTemp, text);
+        return inTemp;
+    }
+
+    // ───────────────────────── Diagnóstico ─────────────────────────
+
+    /// <summary>
+    /// Cambia la ruta del archivo temporal por el nombre de la pestaña.
+    /// Luau escribe la ruta con "/" (C:/Users/...), así que se reemplazan ambas formas.
+    /// </summary>
+    private static string HideTempPath(string text, string tempPath, string title) =>
+        text.Replace(tempPath, title, StringComparison.OrdinalIgnoreCase)
+            .Replace(tempPath.Replace('\\', '/'), title, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Códigos negativos son NTSTATUS de Windows: se muestran también en hexadecimal.</summary>
+    private static string FormatExitCode(int exitCode) =>
+        exitCode < 0 ? $"{exitCode} (0x{unchecked((uint)exitCode):X8})" : exitCode.ToString();
+
+    /// <summary>Explica en español los códigos de salida típicos cuando luau.exe muere antes de correr el script.</summary>
+    private static string? DescribeExitCode(int exitCode) => unchecked((uint)exitCode) switch
+    {
+        0xC0000135 =>
+            "Falta una DLL que luau.exe necesita (MSVCP140.dll / VCRUNTIME140.dll). " +
+            "Instala \"Microsoft Visual C++ Redistributable 2015-2022 (x64)\" y vuelve a intentar.",
+        0xC000007B =>
+            "Hay una DLL de 32 bits o dañada en lugar de la de 64 bits. " +
+            "Reinstala \"Microsoft Visual C++ Redistributable 2015-2022 (x64)\".",
+        0xC0000005 => "luau.exe se cerró por una violación de acceso.",
+        0xC00000FD => "Desbordamiento de pila: probablemente hay una recursión infinita en el script.",
+        0xC0000409 => "luau.exe se cerró de golpe (fallo interno o del sistema).",
+        0xC0000142 => "luau.exe no pudo inicializarse (error al cargar DLLs del sistema).",
+        _ => null
+    };
+
+    /// <summary>Explica por qué Windows no dejó arrancar luau.exe.</summary>
+    private static string? DescribeStartFailure(int win32Error) => win32Error switch
+    {
+        // 4550-4599: Code Integrity / Control de aplicaciones (Smart App Control, WDAC).
+        >= 4550 and <= 4599 =>
+            "Windows bloqueó luau.exe con Smart App Control / Control de aplicaciones, porque no tiene firma digital. " +
+            "Revisa Seguridad de Windows → Control de aplicaciones y navegador → Smart App Control.",
+        225 => "Seguridad de Windows marcó luau.exe como amenaza y lo bloqueó. Revisa el historial de protección.",
+        1260 => "Una directiva de Windows (grupo o empresa) impide ejecutar luau.exe.",
+        5 => "Acceso denegado al iniciar luau.exe. Puede ser el antivirus o permisos de la carpeta.",
+        2 or 3 => "No se encontró luau.exe en la ruta configurada. Elígelo otra vez con el botón Runtime.",
+        193 or 216 => "luau.exe no es un ejecutable válido para este Windows (¿descarga incompleta o de otra arquitectura?).",
+        _ => null
+    };
 }
